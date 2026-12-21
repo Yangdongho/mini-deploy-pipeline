@@ -4,4 +4,4 @@ metadata:
   name: backend-service
 spec:
   selector:
-    slot: blue
+    slot: green

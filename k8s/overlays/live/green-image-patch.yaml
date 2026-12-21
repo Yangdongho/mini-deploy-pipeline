@@ -7,4 +7,4 @@ spec:
     spec:
       containers:
         - name: backend
-          image: mini-backend:study-006
+          image: mini-backend:27b2c04e3c71-1-1
