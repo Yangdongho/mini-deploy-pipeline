@@ -1,5 +1,52 @@
 # Mini Deploy Pipeline
 
+> 현재 구현은 **Kubernetes(kind) 기반 Blue/Green 자동 배포**입니다. 아래의 Docker Compose 내용은 프로젝트의 이전 단계 기록입니다.
+
+## 현재 구현: Kubernetes Blue/Green CD
+
+`test-bluegreen` 브랜치에서 `backend/`, `k8s/` 또는 Kubernetes Workflow를 변경해 push하면, Ubuntu VM의 GitHub Actions self-hosted runner가 같은 VM의 `kind-study` 클러스터에 배포합니다. README만 수정한 push는 배포를 실행하지 않습니다.
+
+```text
+Git push → GitHub Actions → self-hosted runner → Docker image build
+         → kind 노드에 이미지 로드 → 대기 Blue/Green Deployment rollout
+         → 대상 Pod 응답 확인 → Service selector 전환
+         → Kustomize Patch를 Git에 기록
+```
+
+### 구성
+
+| 항목 | 현재 구현 |
+|---|---|
+| 클러스터 | Ubuntu VM의 kind `study` 클러스터 (`kind-study` context) |
+| 앱 | Flask backend, Blue/Green Deployment 각 1 replica |
+| 트래픽 전환 | `backend-service`의 `slot` selector 변경 |
+| 선언 파일 | `k8s/base/`와 `k8s/overlays/live/`의 Kustomize |
+| 자동화 | `.github/workflows/k8s-deploy.yml`, `k8s/deploy.sh`, `k8s/switch.sh` |
+| 이미지 | `mini-backend:<commit-prefix>-<run-number>-<attempt>`, 로컬 빌드 후 `kind load` |
+
+### 배포와 검증
+
+1. 배포 전 Kustomize diff로 Git 선언과 클러스터의 기존 상태를 비교합니다.
+2. 현재 Service 슬롯의 반대편에 새 이미지를 배포하고 rollout을 확인합니다.
+3. 대상 Pod의 응답이 `Hello from Blue` 또는 `Hello from Green`인지 확인한 후 Service를 전환합니다.
+4. 전환 후 Service 응답과 Kustomize diff를 확인합니다.
+5. Workflow가 변경된 이미지·Service Patch를 `test-bluegreen` 브랜치에 자동 커밋합니다. 이 커밋은 새 Workflow 실행을 다시 만들지 않습니다.
+
+VM에서 현재 상태를 확인할 때는 저장소 루트에서 다음을 실행합니다.
+
+```bash
+kubectl get svc backend-service -o jsonpath='{.spec.selector.slot}{"\n"}'
+kubectl diff -k k8s/overlays/live
+```
+
+배포 실패가 항상 전체 롤백을 뜻하지는 않습니다. 대상 이미지 rollout 후 응답 검사에 실패하면 Service는 기존 슬롯을 유지하지만, 대기 슬롯은 새 이미지로 남을 수 있습니다. `switch.sh`는 전환 후 Service 검증이 실패하면 이전 selector로 복구합니다. 실패 원인 조사 후 수정본을 대기 슬롯에 재배포하거나, 필요하면 Deployment와 이미지 Patch를 함께 이전 버전으로 맞춥니다.
+
+**검증 기록:** 2026-12-21 GitHub Actions의 Kubernetes Deploy 단계와 Record live patches 단계이 성공했고, Service는 Green, `kubectl diff -k k8s/overlays/live`는 출력 없이 종료됐습니다.
+
+---
+
+## 이전 단계: Docker Compose Blue/Green
+
 Docker Compose 기반 Blue-Green 배포와 GitHub Actions Self-hosted Runner를 활용한 컨테이너 배포 자동화 프로젝트입니다.
 
 Flask Backend와 Nginx Reverse Proxy를 Blue-Green 구조로 구성하고, Local Private Registry와 GitHub Actions를 연동하여 다음 흐름을 자동화했습니다.
@@ -135,9 +182,9 @@ green backend 배포
 
 ---
 
-# GitHub Actions
+# GitHub Actions (Docker Compose 이전 단계)
 
-`test-bluegreen` 브랜치에 push하면 GitHub Actions가 실행됩니다.
+초기에는 `test-bluegreen` 브랜치 push로 Docker Compose 배포를 실행했습니다. 현재 Docker Workflow는 수동 실행 전용입니다.
 
 ```text
 Developer push
@@ -258,7 +305,6 @@ Bash Deploy Script
 
 # Future Improvements
 
-- Kubernetes 기반 배포 구조로 확장
 - Ansible 기반 서버 설정 자동화
 - Build 서버와 운영 서버 분리
 - 외부 Private Registry 연동
@@ -268,7 +314,7 @@ Bash Deploy Script
 
 ---
 
-# Summary
+# Docker Compose 단계 요약
 
 이 프로젝트는 단순 Bash 배포 스크립트에서 시작하여 Docker Compose 기반 Blue-Green 배포 구조로 확장한 프로젝트입니다.
 
