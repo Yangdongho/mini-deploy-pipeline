@@ -1,0 +1,52 @@
+name: Mini Pipeline CD (Kubernetes)
+
+on:
+  push:
+    branches: [test-bluegreen]
+    paths:
+      - "backend/**"
+      - "k8s/**"
+      - ".github/workflows/k8s-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mini-k8s-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/test-bluegreen'
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check target
+        run: |
+          test "$(kubectl config current-context)" = "kind-study"
+          docker info > /dev/null
+          kind get clusters | grep -qx study
+
+      - name: Deploy
+        id: deploy
+        working-directory: k8s
+        run: |
+          chmod +x switch.sh
+          bash ./deploy.sh "${GITHUB_SHA::12}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Record live patches
+        if: ${{ always() && steps.deploy.outcome != 'skipped' }}
+        run: |
+          git add k8s/overlays/live/blue-image-patch.yaml
+          git add k8s/overlays/live/green-image-patch.yaml
+          git add k8s/overlays/live/service-slot-patch.yaml
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore(k8s): record deployed state"
+            git push origin HEAD:test-bluegreen
+          fi

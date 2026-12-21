@@ -1,0 +1,10 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-blue
+spec:
+  template:
+    spec:
+      containers:
+        - name: backend
+          image: mini-backend:study-005

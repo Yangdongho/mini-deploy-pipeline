@@ -1,10 +1,7 @@
 name: Mini Pipeline CD (Docker, self-hosted)
 
 on:
-  push:
-    branches:
-      - test-bluegreen
-
+  workflow_dispatch:
 jobs:
   run-pipeline:
     runs-on: self-hosted

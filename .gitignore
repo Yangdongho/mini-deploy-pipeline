@@ -26,3 +26,5 @@ yes.pub
 
 # local test files
 runner-test.md
+
+*.bak

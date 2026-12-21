@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-blue
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mini-backend
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: mini-backend
+        slot: blue
+    spec:
+      containers:
+        - name: backend
+          image: mini-backend:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 5000
+          env:
+            - name: APP-MESSAGE
+              value: "Hello from Blue"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 2
+            periodSeconds: 5
