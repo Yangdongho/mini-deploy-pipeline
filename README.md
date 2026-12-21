@@ -1,17 +1,66 @@
-# Mini Deployment Pipeline (Docker + Bash + GitHub Actions)
+# Mini Deploy Pipeline
 
-![Shell](https://img.shields.io/badge/script-bash-blue)
-![Docker](https://img.shields.io/badge/container-docker-blue)
-![Runner](https://img.shields.io/badge/runner-self--hosted-orange)
+> 현재 구현은 **Kubernetes(kind) 기반 Blue/Green 자동 배포**입니다. 아래의 Docker Compose 내용은 프로젝트의 이전 단계 기록입니다.
 
-이 프로젝트는 Docker 기반 애플리케이션을 자동 배포하고  
-Health Check와 Rollback을 수행하는 간단한 CI/CD 파이프라인입니다.
+## 현재 구현: Kubernetes Blue/Green CD
 
-GitHub Actions self-hosted runner를 사용하여
+`test-bluegreen` 브랜치에서 `backend/`, `k8s/` 또는 Kubernetes Workflow를 변경해 push하면, Ubuntu VM의 GitHub Actions self-hosted runner가 같은 VM의 `kind-study` 클러스터에 배포합니다. README만 수정한 push는 배포를 실행하지 않습니다.
 
-git push → 자동 배포 → 상태 검증 → 실패 시 Rollback
+```text
+Git push → GitHub Actions → self-hosted runner → Docker image build
+         → kind 노드에 이미지 로드 → 대기 Blue/Green Deployment rollout
+         → 대상 Pod 응답 확인 → Service selector 전환
+         → Kustomize Patch를 Git에 기록
+```
 
-흐름을 직접 구현하며 DevOps 기본 개념을 학습한 프로젝트입니다.
+### 구성
+
+| 항목 | 현재 구현 |
+|---|---|
+| 클러스터 | Ubuntu VM의 kind `study` 클러스터 (`kind-study` context) |
+| 앱 | Flask backend, Blue/Green Deployment 각 1 replica |
+| 트래픽 전환 | `backend-service`의 `slot` selector 변경 |
+| 선언 파일 | `k8s/base/`와 `k8s/overlays/live/`의 Kustomize |
+| 자동화 | `.github/workflows/k8s-deploy.yml`, `k8s/deploy.sh`, `k8s/switch.sh` |
+| 이미지 | `mini-backend:<commit-prefix>-<run-number>-<attempt>`, 로컬 빌드 후 `kind load` |
+
+### 배포와 검증
+
+1. 배포 전 Kustomize diff로 Git 선언과 클러스터의 기존 상태를 비교합니다.
+2. 현재 Service 슬롯의 반대편에 새 이미지를 배포하고 rollout을 확인합니다.
+3. 대상 Pod의 응답이 `Hello from Blue` 또는 `Hello from Green`인지 확인한 후 Service를 전환합니다.
+4. 전환 후 Service 응답과 Kustomize diff를 확인합니다.
+5. Workflow가 변경된 이미지·Service Patch를 `test-bluegreen` 브랜치에 자동 커밋합니다. 이 커밋은 새 Workflow 실행을 다시 만들지 않습니다.
+
+VM에서 현재 상태를 확인할 때는 저장소 루트에서 다음을 실행합니다.
+
+```bash
+kubectl get svc backend-service -o jsonpath='{.spec.selector.slot}{"\n"}'
+kubectl diff -k k8s/overlays/live
+```
+
+배포 실패가 항상 전체 롤백을 뜻하지는 않습니다. 대상 이미지 rollout 후 응답 검사에 실패하면 Service는 기존 슬롯을 유지하지만, 대기 슬롯은 새 이미지로 남을 수 있습니다. `switch.sh`는 전환 후 Service 검증이 실패하면 이전 selector로 복구합니다. 실패 원인 조사 후 수정본을 대기 슬롯에 재배포하거나, 필요하면 Deployment와 이미지 Patch를 함께 이전 버전으로 맞춥니다.
+
+**검증 기록:** 2026-12-21 GitHub Actions의 Kubernetes Deploy 단계와 Record live patches 단계이 성공했고, Service는 Green, `kubectl diff -k k8s/overlays/live`는 출력 없이 종료됐습니다.
+
+---
+
+## 이전 단계: Docker Compose Blue/Green
+
+Docker Compose 기반 Blue-Green 배포와 GitHub Actions Self-hosted Runner를 활용한 컨테이너 배포 자동화 프로젝트입니다.
+
+Flask Backend와 Nginx Reverse Proxy를 Blue-Green 구조로 구성하고, Local Private Registry와 GitHub Actions를 연동하여 다음 흐름을 자동화했습니다.
+
+```text
+git push
+→ GitHub Actions
+→ self-hosted runner
+→ Docker image build
+→ Local Registry push
+→ inactive backend deploy
+→ health check
+→ nginx upstream switch
+```
 
 ---
 
@@ -19,190 +68,256 @@ git push → 자동 배포 → 상태 검증 → 실패 시 Rollback
 
 ```mermaid
 flowchart TD
+    A[Developer git push] --> B[GitHub Repository]
+    B --> C[GitHub Actions]
+    C --> D[Self-hosted Runner]
+    D --> E[deploy.sh]
 
-A[Developer git push] --> B[GitHub Repository]
+    E --> F[Docker Build]
+    F --> G[Local Registry]
+    G --> H[Docker Compose]
 
-B --> C[GitHub Actions]
+    H --> I[Backend Blue]
+    H --> J[Backend Green]
 
-C --> D[self-hosted runner]
+    K[Nginx Reverse Proxy] --> I
+    K --> J
+    L[Client] --> K
 
-D --> E[run_all.sh]
-
-E --> F[deploy.sh Docker build]
-F --> G[Docker Container run]
-
-G --> H[health_check.sh]
-
-H -->|success| I[version update]
-
-H -->|fail| J[rollback.sh]
-
-J --> K[previous container run]
-
-D --> L["/opt/mini-deploy/state"]
-
-L --> M[config.env]
-L --> N[version.txt]
-L --> O[active_version.txt]
+    M[cAdvisor] --> N[Prometheus]
+    N --> O[Grafana]
 ```
 
 ---
 
 # Features
 
-- Docker 기반 애플리케이션 자동 배포
-- Health Check 기반 배포 성공 / 실패 판단
-- 실패 시 이전 버전 컨테이너 자동 Rollback
-- GitHub Actions self-hosted runner 기반 자동 실행
-- 배포 파이프라인 로그 기록
-- 버전 기반 컨테이너 관리
-- runtime state directory 분리
+- Docker Compose 기반 Blue-Green 배포
+- Nginx Reverse Proxy 기반 트래픽 전환
+- Health Check 성공 시에만 active backend 변경
+- Local Private Registry 기반 이미지 버전 관리
+- GitHub Actions Self-hosted Runner 기반 자동 배포
+- Prometheus / cAdvisor / Grafana 기반 컨테이너 모니터링
+- Active backend 장애 상황 재현 및 복구 테스트
 
 ---
 
-# Pipeline Flow
+# Tech Stack
 
-```
-Developer
-   ↓ git push
-GitHub
-   ↓
-GitHub Actions
-   ↓
-Self-hosted Runner
-   ↓
-run_all.sh
-   ↓
-deploy.sh (Docker build + run)
-   ↓
-health_check.sh
-   ↓
-success → version update
-fail → rollback.sh
-```
-
----
-
-# Runtime State Directory
-
-CI 실행 workspace와 runtime 상태 파일을 분리하기 위해  
-다음 디렉토리를 사용합니다.
-
-```
-/opt/mini-deploy/state
-```
-
-여기에는 다음 파일이 저장됩니다.
-
-```
-config.env
-version.txt
-active_version.txt
-```
-
-| 파일 | 설명 |
-|-----|------|
-| config.env | 배포 환경 변수 설정 |
-| version.txt | 다음 배포 버전 |
-| active_version.txt | 현재 실행 중인 버전 |
-
-이 구조를 통해 CI workspace와 runtime 상태를 분리했습니다.
+| Component | Description |
+|---|---|
+| OS | Rocky Linux |
+| Backend | Flask |
+| Proxy | Nginx |
+| Container | Docker, Docker Compose |
+| Registry | Local Private Registry |
+| CI/CD | GitHub Actions, Self-hosted Runner |
+| Monitoring | Prometheus, cAdvisor, Grafana |
+| Script | Bash |
 
 ---
 
 # Project Structure
 
-```
+```text
 mini-deploy-pipeline
 │
-├ deploy.sh
-├ rollback.sh
-├ health_check.sh
-├ run_all.sh
-├ Dockerfile
-├ index.html
+├── backend
+│   ├── app.py
+│   └── dockerfile
 │
-└ .github/workflows
-   └ workflow.yml
+├── nginx
+│   ├── dockerfile
+│   ├── default.conf
+│   ├── upstream.blue
+│   ├── upstream.green
+│   └── upstream.conf
+│
+├── monitoring
+│   ├── docker-compose.yml
+│   └── prometheus.yml
+│
+├── docs
+│   └── monitoring-test.md
+│
+├── .github/workflows
+│   └── workflow.yml
+│
+├── docker-compose.yml
+├── deploy.sh
+├── health_check.sh
+├── switch.sh
+├── rollback.sh
+└── README.md
 ```
 
-| 파일 | 설명 |
-|-----|------|
-| deploy.sh | Docker 이미지 빌드 및 컨테이너 배포 |
-| health_check.sh | 서비스 정상 동작 확인 |
-| rollback.sh | 이전 버전 컨테이너로 롤백 |
-| run_all.sh | 전체 파이프라인 실행 |
-| Dockerfile | nginx 기반 컨테이너 이미지 생성 |
-| workflow.yml | GitHub Actions CI/CD 설정 |
-
 ---
 
-# Deployment Process
+# Deployment Flow
 
-배포 과정은 다음 단계로 진행됩니다.
-
-1. Docker 이미지 빌드  
-2. 기존 컨테이너 중지 및 제거  
-3. 새로운 버전 컨테이너 실행  
-4. Health Check 수행  
-5. 실패 시 이전 버전 Rollback  
-
----
-
-# Development Environment
-
-| Component | Description |
-|---|---|
-OS | Rocky Linux |
-Shell | Bash |
-Container | Docker |
-Web Server | Nginx |
-CI/CD | GitHub Actions |
-Runner | self-hosted runner |
-
----
-
-# Deployment Example
-
-실제 파이프라인 실행 로그 예시입니다.
+배포는 `deploy.sh`를 통해 진행됩니다.
 
 ```text
-[2026-03-04 20:18:11] step=pipeline status=START
-[2026-03-04 20:18:11] step=deploy status=START
-[DEPLOY-DOCKER] build image
-[DEPLOY-DOCKER] run docker container
-[2026-03-04 20:18:17] step=deploy status=OK
-[2026-03-04 20:18:20] step=health_check status=OK
-[2026-03-04 20:18:20] step=pipeline status=OK
+1. 현재 active backend 확인
+2. 반대편 inactive backend를 target으로 지정
+3. Backend Docker image build
+4. Local Registry에 image push
+5. target backend 컨테이너 재생성
+6. Health Check 수행
+7. Nginx upstream 전환
+8. 기존 active backend stop
 ```
 
-이 파이프라인은 다음 작업을 자동으로 수행합니다.
+예시:
 
-- Docker 이미지 빌드
-- 새로운 컨테이너 버전 실행
-- 서비스 Health Check 수행
-- 버전 상태 파일 업데이트
-- 실패 시 자동 Rollback
+```text
+active = blue
+target = green
+
+green backend 배포
+→ health check 성공
+→ nginx upstream green 전환
+→ blue backend stop
+```
+
+---
+
+# GitHub Actions (Docker Compose 이전 단계)
+
+초기에는 `test-bluegreen` 브랜치 push로 Docker Compose 배포를 실행했습니다. 현재 Docker Workflow는 수동 실행 전용입니다.
+
+```text
+Developer push
+→ GitHub Actions
+→ Self-hosted Runner
+→ deploy.sh
+→ Blue-Green Deploy
+```
+
+GitHub Actions 환경에서는 `GITHUB_SHA`를 이미지 태그로 사용하여 배포된 컨테이너가 어떤 커밋 기준인지 추적할 수 있습니다.
+
+```text
+localhost:5000/mini-backend:<commit-hash>
+```
+
+---
+
+# Monitoring
+
+Prometheus, cAdvisor, Grafana를 사용하여 컨테이너 상태를 모니터링했습니다.
+
+```text
+cAdvisor
+→ Docker container metrics 수집
+
+Prometheus
+→ metrics 저장
+
+Grafana
+→ CPU / Memory / Network 시각화
+```
+
+확인한 주요 메트릭:
+
+```text
+container_cpu_usage_seconds_total
+container_memory_usage_bytes
+container_network_receive_bytes_total
+```
+
+---
+
+# Failure Test
+
+Active backend 컨테이너를 중지하여 장애 상황을 재현했습니다.
+
+```text
+active backend stop
+→ nginx upstream 대상 없음
+→ 502 Bad Gateway 발생
+→ switch.sh로 반대편 backend 전환
+→ 서비스 복구 확인
+```
+
+자세한 테스트 기록은 `docs/monitoring-test.md`에 정리했습니다.
+
+---
+
+# Troubleshooting
+
+## docker compose up 실행 시 pull access denied
+
+원인:
+
+```text
+BACKEND_IMAGE 환경변수 없이 docker compose up 실행
+→ 기본값 mini-backend:latest 사용
+→ 로컬 이미지 없음
+→ Docker Hub pull 시도
+→ 실패
+```
+
+해결:
+
+```bash
+BACKEND_IMAGE=localhost:5000/mini-backend:<tag> docker compose -p deploy-test up -d
+```
+
+## docker run으로 nginx 실행 시 backend-blue를 찾지 못함
+
+원인:
+
+```text
+backend-blue는 Docker Compose network 내부의 service DNS 이름입니다.
+docker run으로 단독 실행하면 Compose network와 service DNS를 사용할 수 없습니다.
+```
+
+정리:
+
+```text
+단일 컨테이너 테스트
+→ docker run 가능
+
+여러 컨테이너가 서비스명으로 통신하는 구조
+→ docker compose 사용
+```
+
+---
+
+# Improvement History
+
+초기에는 Bash 기반 단일 컨테이너 배포 구조로 시작했습니다.
+
+이후 다음 순서로 개선했습니다.
+
+```text
+Bash Deploy Script
+→ Docker Build / Run
+→ Docker Compose 2-Tier
+→ Nginx Reverse Proxy
+→ Blue-Green Deploy
+→ Monitoring
+→ Local Private Registry
+→ GitHub Actions Self-hosted Runner 자동 배포
+```
 
 ---
 
 # Future Improvements
 
-- Docker Registry 기반 이미지 관리
-- Blue-Green 배포 전략 적용
-- Slack / Discord 배포 알림
-- GitHub hosted runner 지원
+- Ansible 기반 서버 설정 자동화
+- Build 서버와 운영 서버 분리
+- 외부 Private Registry 연동
+- 승인 기반 CD Job 구성
+- Blue-Green 실패 시 자동 Rollback 추가
+- Alertmanager 기반 알림 연동
 
 ---
 
-# Summary
+# Docker Compose 단계 요약
 
-이 프로젝트는 DevOps 배포 파이프라인의 핵심 흐름인
+이 프로젝트는 단순 Bash 배포 스크립트에서 시작하여 Docker Compose 기반 Blue-Green 배포 구조로 확장한 프로젝트입니다.
 
-자동 배포  
-서비스 검증  
-실패 대응 (Rollback)  
-CI/CD 자동화  
+Local Registry와 GitHub Actions Self-hosted Runner를 연동하여 이미지 빌드, 저장, 배포, Health Check, 트래픽 전환까지 자동화했습니다.
 
-구조를 Docker와 GitHub Actions 기반으로 구현한 실습 프로젝트입니다.
-
+또한 Prometheus, cAdvisor, Grafana를 통해 컨테이너 상태를 모니터링하고, backend 장애 상황에서 Nginx upstream 전환을 통한 복구 흐름을 검증했습니다.
